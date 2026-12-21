@@ -1,5 +1,7 @@
 #include "pch.h"
 #include "helpers.h"
+#include "output-stats.h"
+#include <cmath>
 #include <regex>
 #include <atomic>
 #include <memory>
@@ -13,6 +15,119 @@
 #include "protocols.h"
 
 #include "obs.hpp"
+
+namespace
+{
+QString FormatBitrate(double bps)
+{
+    static constexpr const char* units[] = {"bps", "Kbps", "Mbps", "Gbps", "Tbps"};
+    size_t index = 0;
+    while (bps >= 1000.0 && index + 1 < sizeof(units) / sizeof(*units)) {
+        bps /= 1000.0;
+        ++index;
+    }
+    return QStringLiteral("%1 %2").arg(bps, 0, 'f', index == 0 ? 0 : (bps < 10 ? 2 : 1))
+        .arg(QString::fromLatin1(units[index]));
+}
+
+QString FormatNetworkStats(const OutputStatsSnapshot& stats)
+{
+    QStringList parts;
+    if (stats.dropped_frames == 0) {
+        parts << QString::fromUtf8(obs_module_text("Stats.Network.NoLoss"));
+    } else {
+        parts << QString::fromUtf8(obs_module_text("Stats.Network.Recent"))
+                     .arg(stats.recent_loss_percent > 0 && stats.recent_loss_percent < 0.05 ? QStringLiteral("<0.1") : QString::number(stats.recent_loss_percent, 'f', 1));
+        if (stats.dropped_frames > 0) {
+            parts << QString::fromUtf8(obs_module_text("Stats.Network.Total"))
+                         .arg(stats.total_loss_percent < 0.05 ? QStringLiteral("<0.1") : QString::number(stats.total_loss_percent, 'f', 1));
+        }
+    }
+
+    if (stats.congestion_percent >= 1.0) {
+        parts << QString::fromUtf8(obs_module_text("Stats.Network.Congestion"))
+                     .arg(QString::number(stats.congestion_percent, 'f', 0));
+    }
+    return parts.join(QStringLiteral(" · "));
+}
+
+QString FormatNetworkStatsTooltip(const OutputStatsSnapshot& stats)
+{
+    return QString::fromUtf8(obs_module_text("Stats.Network.Tooltip"))
+        .arg(QString::number(stats.recent_loss_percent, 'f', 1))
+        .arg(QString::number(stats.dropped_frames))
+        .arg(QString::number(stats.total_frames))
+        .arg(QString::number(stats.total_loss_percent, 'f', 1))
+        .arg(QString::number(stats.congestion_percent, 'f', 0));
+}
+
+enum class StreamHealth
+{
+    Inactive,
+    Healthy,
+    Warning,
+    Error,
+};
+
+void SetStatusDot(QLabel* label, StreamHealth health)
+{
+    label->setText(QString(QChar(0x25CF)));
+    switch (health) {
+    case StreamHealth::Healthy:
+        label->setStyleSheet("color: #49c66a;");
+        break;
+    case StreamHealth::Warning:
+        label->setStyleSheet("color: #ffb020;");
+        break;
+    case StreamHealth::Error:
+        label->setStyleSheet("color: #ff4d4d;");
+        break;
+    default:
+        label->setStyleSheet("color: #777777;");
+        break;
+    }
+}
+
+StreamHealth UpdateNetworkStatsLabel(QLabel* label, const OutputStatsSnapshot& stats)
+{
+    label->setTextFormat(Qt::PlainText);
+    label->setText(FormatNetworkStats(stats));
+    label->setToolTip(FormatNetworkStatsTooltip(stats));
+
+    if (stats.recent_loss_percent > 5.0 || stats.congestion_percent >= 80.0) {
+        label->setStyleSheet("color: #ff4d4d;");
+        return StreamHealth::Error;
+    } else if (stats.recent_loss_percent > 1.0 || stats.congestion_percent >= 50.0) {
+        label->setStyleSheet("color: #ffb020;");
+        return StreamHealth::Warning;
+    } else {
+        label->setStyleSheet("");
+        return StreamHealth::Healthy;
+    }
+}
+
+OutputStatsSnapshot ReadStats(OutputStatsTracker& tracker, obs_output_t* output, StatsClock::time_point now)
+{
+    return tracker.Update(now, obs_output_get_total_bytes(output),
+        (std::max)(0, obs_output_get_total_frames(output)),
+        (std::max)(0, obs_output_get_frames_dropped(output)), obs_output_get_congestion(output));
+}
+
+void ShowStats(QLabel* summary, QLabel* network, QLabel* dot, const OutputStatsSnapshot& stats,
+               StatsClock::duration elapsed)
+{
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+    const auto text = QStringLiteral("%1:%2:%3  %4  %5 FPS")
+        .arg(static_cast<qlonglong>(seconds / 3600), 2, 10, QLatin1Char('0'))
+        .arg(static_cast<int>(seconds / 60 % 60), 2, 10, QLatin1Char('0'))
+        .arg(static_cast<int>(seconds % 60), 2, 10, QLatin1Char('0'))
+        .arg(FormatBitrate(stats.bitrate_bps))
+        .arg(static_cast<int>(std::round(stats.fps)));
+    summary->setText(text);
+    summary->setToolTip(text);
+    SetStatusDot(dot, UpdateNetworkStatsLabel(network, stats));
+}
+}
 
 class SharedSceneView final
 {
@@ -232,21 +347,18 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     std::string targetid_;
     OutputTargetConfigPtr config_;
 
-    QPushButton* btn_ = 0;
+    QToolButton* btn_ = 0;
     QLabel* name_ = 0;
     QLabel* msg_ = 0;
     QLabel* status_dot_ = 0;
-    QCheckBox* enabled_cb_ = 0;
+    QAction* enabled_action_ = nullptr;
+    QLabel* network_msg_ = nullptr;
 
-    using clock = std::chrono::steady_clock;
+    using clock = StatsClock;
     clock::time_point begin_time_;
-    clock::time_point last_info_time_;
-    uint64_t total_frames_ = 0;
-    uint64_t total_bytes_ = 0;
-    QTimer* timer_ = 0;
-
-    QPushButton* edit_btn_ = 0;
-    QPushButton* remove_btn_ = 0;
+    OutputStatsTracker stats_tracker_;
+    QTimer* timer_ = nullptr;
+    QAction* remove_action_ = nullptr;
 
     obs_output_t* output_ = 0;
     // Owned reference to the service handed to output_ (the output itself only keeps a weak back-pointer).
@@ -267,8 +379,8 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     obs_hotkey_id startHotkeyId_ = OBS_INVALID_HOTKEY_ID;
     obs_hotkey_id stopHotkeyId_ = OBS_INVALID_HOTKEY_ID;
 
-    QPushButton* GetDeleteButton() {
-        return remove_btn_;
+    QAction* GetDeleteAction() override {
+        return remove_action_;
     }
 
     bool PrepareOutputService()
@@ -576,77 +688,24 @@ class PushWidgetImpl : public PushWidget, public IOBSOutputEventHanlder
     }
 
 
-    void UpdateStreamStatus() {
-        using namespace std::chrono;
-
-        if (!output_)
+    void UpdateStreamStatus()
+    {
+        if (!output_ || isReconnecting_ || !IsRunning())
             return;
 
-        static const char* units[] = {
-            "bps", "Kbps", "Mbps", "Gbps", "Tbps", "Pbps", "Ebps", "Zbps", "Ybps"
-        };
-
-        auto new_bytes = obs_output_get_total_bytes(output_);
-        auto new_frames = obs_output_get_total_frames(output_);
-        auto now = clock::now();
-
-        auto interval = std::chrono::duration_cast<std::chrono::duration<double>>(now - last_info_time_).count();
-        if (interval > 0)
-        {
-            auto duration = now - begin_time_;
-            auto hh = duration_cast<hours>(duration);
-            duration -= hh;
-            auto mm = duration_cast<minutes>(duration);
-            duration -= mm;
-            auto ss = duration_cast<seconds>(duration);
-            duration -= ss;
-
-            char strDuration[64] = { 0 };
-            snprintf(strDuration, sizeof(strDuration), "%02d:%02d:%02d", (int)hh.count(), (int)mm.count(), (int)ss.count());
-
-            char strFps[32] = { 0 };
-            snprintf(strFps, sizeof(strFps), "%d FPS", static_cast<int>(std::round((new_frames - total_frames_) / interval)));
-
-            auto bps = (new_bytes - total_bytes_) * 8 / interval;
-            auto strBps = [&]()-> std::string {
-                if (bps > 0)
-                {
-                    int unitMaxIndex = sizeof(units) / sizeof(*units);
-                    int unitIndex = static_cast<int>(log10(bps) / 3);
-                    if (unitIndex >= unitMaxIndex)
-                        unitIndex = unitMaxIndex - 1;
-                    auto strVal = std::to_string(bps / pow(1000, unitIndex)).substr(0, 4);
-                    if (!strVal.empty() && strVal.back() == '.')
-                        strVal.pop_back();
-                    return strVal + " " + units[unitIndex];
-                }
-                else
-                {
-                    return "0 bps";
-                }
-            }();
-            
-            msg_->setText((std::string(strDuration) + "  " + strBps + "  " + strFps).c_str());
-        }
-
-        total_frames_ = new_frames;
-        total_bytes_ = new_bytes;
-        last_info_time_ = now;
+        const auto now = clock::now();
+        const auto stats = ReadStats(stats_tracker_, output_, now);
+        ShowStats(msg_, network_msg_, status_dot_, stats, now - begin_time_);
     }
 
-    void UpdateStatusDot(bool stopped = false) {
-        if (!status_dot_)
-            return;
-
-        const char* color = "#888888"; // stopped / idle
-        if (isReconnecting_ || isConnecting_)
-            color = "#e6b800"; // connecting / reconnecting
+    void UpdateStatusDot(bool stopped = false)
+    {
+        if (isConnecting_ || isReconnecting_)
+            SetStatusDot(status_dot_, StreamHealth::Warning);
         else if (!stopped && IsRunning())
-            color = "#2ecc71"; // live
-        else if (lastErrorCode_ != 0)
-            color = "#e74c3c"; // last attempt failed
-
-        status_dot_->setStyleSheet(QString("color: %1;").arg(color));
+            SetStatusDot(status_dot_, StreamHealth::Healthy);
+        else
+            SetStatusDot(status_dot_, lastErrorCode_ ? StreamHealth::Error : StreamHealth::Inactive);
     }
 
     OBS_MULTI_RTMP_DEFINE_WEAK_THIS()
@@ -686,41 +745,58 @@ public:
         });
 
         auto layout = new QGridLayout(this);
-        layout->addWidget(status_dot_ = new QLabel(u8"●", this), 0, 0);
-        layout->addWidget(name_ = new QLabel(obs_module_text("NewStreaming"), this), 0, 1, 1, 3);
+        layout->setContentsMargins(4, 2, 4, 2);
+        layout->setHorizontalSpacing(4);
+        layout->setVerticalSpacing(2);
+        layout->setColumnStretch(2, 1);
 
-        layout->addWidget(enabled_cb_ = new QCheckBox(this), 1, 0);
-        enabled_cb_->setToolTip(obs_module_text("Target.Enabled"));
-        QObject::connect(enabled_cb_, &QCheckBox::clicked, [this](bool checked) {
-            SetEnabled(checked);
-        });
+        layout->addWidget(status_dot_ = new QLabel(this), 0, 0);
+        status_dot_->setFixedWidth(12);
+        SetStatusDot(status_dot_, StreamHealth::Inactive);
 
-        layout->addWidget(btn_ = new QPushButton(obs_module_text("Btn.Start"), this), 1, 1);
-        QObject::connect(btn_, &QPushButton::clicked, [this]() {
+        layout->addWidget(name_ = new QLabel(obs_module_text("NewStreaming"), this), 0, 1);
+        name_->setTextFormat(Qt::PlainText);
+        name_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        name_->setMinimumWidth(44);
+        name_->setStyleSheet("font-weight: bold;");
+
+        layout->addWidget(msg_ = new QLabel(u8"", this), 0, 2);
+        msg_->setTextFormat(Qt::PlainText);
+        msg_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+        layout->addWidget(btn_ = new QToolButton(this), 0, 3);
+        btn_->setText(QString(QChar(0x25B6)));
+        btn_->setToolTip(obs_module_text("Btn.Start"));
+        btn_->setAccessibleName(obs_module_text("Btn.Start"));
+        btn_->setFixedWidth(30);
+        QObject::connect(btn_, &QToolButton::clicked, [this]() {
             StartStop();
         });
 
-        layout->addWidget(edit_btn_ = new QPushButton(obs_module_text("Btn.Edit"), this), 1, 2);
-        QObject::connect(edit_btn_, &QPushButton::clicked, [this]() {
+        auto menuButton = new QToolButton(this);
+        menuButton->setText(QString(QChar(0x22EF)));
+        menuButton->setAccessibleName(obs_module_text("Btn.More"));
+        menuButton->setFixedWidth(30);
+        menuButton->setPopupMode(QToolButton::InstantPopup);
+        auto menu = new QMenu(menuButton);
+        enabled_action_ = menu->addAction(obs_module_text("Target.EnabledShort"));
+        enabled_action_->setCheckable(true);
+        enabled_action_->setToolTip(obs_module_text("Target.Enabled"));
+        menu->setToolTipsVisible(true);
+        connect(enabled_action_, &QAction::triggered, this, &PushWidgetImpl::SetEnabled);
+        menu->addSeparator();
+        auto editAction = menu->addAction(obs_module_text("Btn.Edit"));
+        remove_action_ = menu->addAction(obs_module_text("Btn.Delete"));
+        menuButton->setMenu(menu);
+        layout->addWidget(menuButton, 0, 4);
+
+        QObject::connect(editAction, &QAction::triggered, this, [this]() {
             ShowEditDlg();
         });
 
-        layout->addWidget(remove_btn_ = new QPushButton(obs_module_text("Btn.Delete"), this), 1, 3);
-
-        // Keep action buttons usable in narrow docks across OBS themes.
-        for (auto button : { btn_, edit_btn_, remove_btn_ }) {
-            button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-            button->setMinimumWidth(0);
-            button->setMinimumHeight(button->fontMetrics().height() + 8);
-        }
-        layout->setColumnStretch(1, 1);
-        layout->setColumnStretch(2, 1);
-        layout->setColumnStretch(3, 1);
-
-        layout->addWidget(msg_ = new QLabel(u8"", this), 2, 0, 1, 4);
-        msg_->setWordWrap(true);
-        layout->addItem(new QSpacerItem(0, 10), 3, 0);
-        setLayout(layout);
+        layout->addWidget(network_msg_ = new QLabel(this), 1, 1, 1, 4);
+        network_msg_->setMinimumHeight(network_msg_->fontMetrics().height());
+        network_msg_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
         LoadConfig();
         UpdateStatusDot();
@@ -791,6 +867,11 @@ public:
             blog(LOG_DEBUG, "Streaming to output: %s", output_id);
 
             output_ = obs_output_create(output_id, "multi-output", output_settings, nullptr);
+            if (!output_) {
+                SetMsg(obs_module_text("Error.StartOutput"));
+                SetStatusDot(status_dot_, StreamHealth::Error);
+                return;
+            }
             SetMeAsHandler(output_);
         }
 
@@ -884,16 +965,22 @@ public:
     void LoadConfig()
     {
         name_->setText(QString::fromUtf8(config_->name));
-        if (enabled_cb_)
-            enabled_cb_->setChecked(config_->enabled);
+        name_->setToolTip(name_->text());
+        enabled_action_->setChecked(config_->enabled);
+        if (!IsRunning() && !isStarting_) {
+            SetPrimaryAction(false);
+            SetMsg(obs_module_text(config_->enabled ? "Stats.Inactive" : "Status.Disabled"));
+        }
     }
 
     void ResetInfo()
     {
-        total_frames_ = 0;
-        total_bytes_ = 0;
-        last_info_time_ = clock::now();
-        msg_->setText("");
+        stats_tracker_ = {};
+        if (output_ && IsRunning())
+            ReadStats(stats_tracker_, output_, clock::now());
+        network_msg_->clear();
+        network_msg_->setToolTip({});
+        network_msg_->setStyleSheet({});
     }
 
     bool IsRunning() override
@@ -905,11 +992,12 @@ public:
 
     void SetEnabled(bool enabled) override
     {
+        if (IsRunning() || isStarting_) {
+            enabled_action_->setChecked(config_->enabled);
+            return;
+        }
         config_->enabled = enabled;
-        if (enabled_cb_ && enabled_cb_->isChecked() != enabled)
-            enabled_cb_->setChecked(enabled);
-        if (!enabled && IsRunning())
-            obs_output_force_stop(output_);
+        LoadConfig();
         SaveMultiOutputConfig();
         UpdateStatusDot();
     }
@@ -953,6 +1041,18 @@ public:
         msg_->setToolTip(msg);
     }
 
+    void SetPrimaryAction(bool running)
+    {
+        const auto text = QString(QChar(running ? 0x25A0 : 0x25B6));
+        const auto tooltip = obs_module_text(running ? "Status.Stop" : "Btn.Start");
+        btn_->setText(text);
+        btn_->setToolTip(tooltip);
+        btn_->setAccessibleName(tooltip);
+        btn_->setEnabled(running || config_->enabled);
+        enabled_action_->setEnabled(!running);
+        remove_action_->setEnabled(!running);
+    }
+
     // obs logical
     void OnStarting() override
     {
@@ -961,11 +1061,8 @@ public:
             isConnecting_ = true;
             isReconnecting_ = false;
             lastErrorCode_ = 0;
-            remove_btn_->setEnabled(false);
-            btn_->setText(obs_module_text("Status.Stop"));
-            btn_->setEnabled(true);
+            SetPrimaryAction(true);
             SetMsg(obs_module_text("Status.Connecting"));
-            remove_btn_->setEnabled(false);
             UpdateStatusDot();
         });
     }
@@ -976,9 +1073,7 @@ public:
             isStarting_ = false;
             isConnecting_ = false;
             isReconnecting_ = false;
-            remove_btn_->setEnabled(false);
-            btn_->setText(obs_module_text("Status.Stop"));
-            btn_->setEnabled(true);
+            SetPrimaryAction(true);
             SetMsg(obs_module_text("Status.Streaming"));
 
             ResetInfo();
@@ -992,10 +1087,9 @@ public:
         RunInUIThread([this]() {
             timer_->stop();
             isReconnecting_ = true;
+            ResetInfo();
 
-            remove_btn_->setEnabled(false);
-            btn_->setText(obs_module_text("Status.Stop"));
-            btn_->setEnabled(true);
+            SetPrimaryAction(true);
             SetMsg(obs_module_text("Status.Reconnecting"));
             UpdateStatusDot();
         });
@@ -1005,9 +1099,7 @@ public:
     {
         RunInUIThread([this]() {
             isReconnecting_ = false;
-            remove_btn_->setEnabled(false);
-            btn_->setText(obs_module_text("Status.Stop"));
-            btn_->setEnabled(true);
+            SetPrimaryAction(true);
             SetMsg(obs_module_text("Status.Streaming"));
 
             ResetInfo();
@@ -1021,10 +1113,9 @@ public:
         RunInUIThread([this]() {
             timer_->stop();
 
-            remove_btn_->setEnabled(false);
-            btn_->setText(obs_module_text("Status.Stop"));
-            btn_->setEnabled(true);
+            SetPrimaryAction(true);
             SetMsg(obs_module_text("Status.Stopping"));
+            SetStatusDot(status_dot_, StreamHealth::Warning);
         });
     }
 
@@ -1040,15 +1131,12 @@ public:
             ResetInfo();
             timer_->stop();
 
-            remove_btn_->setEnabled(true);
-            btn_->setText(obs_module_text("Btn.Start"));
-            btn_->setEnabled(true);
-            SetMsg(u8"");
+            SetPrimaryAction(false);
 
             switch(code)
             {
                 case 0:
-                    SetMsg(u8"");
+                    SetMsg(obs_module_text(config_->enabled ? "Stats.Inactive" : "Status.Disabled"));
                     break;
                 case -1:
                     SetMsg(obs_module_text("Error.WrongRTMPUrl"));
@@ -1072,6 +1160,113 @@ public:
     }
 };
 
+class MainOutputStatsWidgetImpl : public MainOutputStatsWidget
+{
+public:
+    explicit MainOutputStatsWidgetImpl(QWidget* parent = 0)
+        : QWidget(parent)
+    {
+        setObjectName("main-output-stats-widget");
+
+        auto layout = new QGridLayout(this);
+        layout->setContentsMargins(4, 2, 4, 2);
+        layout->setHorizontalSpacing(4);
+        layout->setVerticalSpacing(2);
+        layout->setColumnStretch(2, 1);
+
+        layout->addWidget(status_dot_ = new QLabel(this), 0, 0);
+        status_dot_->setFixedWidth(12);
+        SetStatusDot(status_dot_, StreamHealth::Inactive);
+
+        auto name = new QLabel(QString::fromUtf8(obs_module_text("Stats.MainOutput")), this);
+        name->setStyleSheet("font-weight: bold;");
+        layout->addWidget(name, 0, 1);
+
+        layout->addWidget(msg_ = new QLabel(QString::fromUtf8(obs_module_text("Stats.Inactive")), this), 0, 2);
+        msg_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+        auto badge = new QLabel(QString::fromUtf8(obs_module_text("Stats.MainBadge")), this);
+        badge->setStyleSheet("color: #888888; font-size: 10px;");
+        layout->addWidget(badge, 0, 3);
+
+        layout->addWidget(network_msg_ = new QLabel(u8"", this), 1, 1, 1, 3);
+        network_msg_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+        timer_ = new QTimer(this);
+        timer_->setInterval(std::chrono::milliseconds(1000));
+        QObject::connect(timer_, &QTimer::timeout, [this]() {
+            UpdateStreamStatus();
+        });
+    }
+
+    void OnOBSEvent(obs_frontend_event ev) override
+    {
+        if (ev == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+            timer_->start();
+            UpdateStreamStatus();
+        } else if (ev == OBS_FRONTEND_EVENT_EXIT) {
+            timer_->stop();
+        }
+    }
+
+private:
+    void ResetInactive()
+    {
+        active_ = false;
+        observed_output_ = nullptr;
+        stats_tracker_.Reset(StatsClock::now());
+        msg_->setText(QString::fromUtf8(obs_module_text("Stats.Inactive")));
+        msg_->setToolTip({});
+        network_msg_->setToolTip({});
+        network_msg_->setText("");
+        network_msg_->setStyleSheet("");
+        SetStatusDot(status_dot_, StreamHealth::Inactive);
+    }
+
+    void UpdateStreamStatus()
+    {
+        OBSOutputAutoRelease output = obs_frontend_get_streaming_output();
+        if (!output || !obs_output_active(output)) {
+            if (active_)
+                ResetInactive();
+            return;
+        }
+
+        const auto now = StatsClock::now();
+        if (!active_ || observed_output_ != output) {
+            active_ = true;
+            observed_output_ = output;
+            begin_time_ = now;
+            stats_tracker_ = {};
+        }
+
+        if (obs_output_reconnecting(output)) {
+            stats_tracker_ = {};
+            msg_->setText(obs_module_text("Status.Reconnecting"));
+            network_msg_->clear();
+            network_msg_->setToolTip({});
+            SetStatusDot(status_dot_, StreamHealth::Warning);
+            return;
+        }
+
+        const auto stats = ReadStats(stats_tracker_, output, now);
+        ShowStats(msg_, network_msg_, status_dot_, stats, now - begin_time_);
+    }
+
+    QLabel* status_dot_ = 0;
+    QLabel* msg_ = 0;
+    QLabel* network_msg_ = 0;
+    QTimer* timer_ = 0;
+    OutputStatsTracker stats_tracker_;
+    StatsClock::time_point begin_time_;
+    obs_output_t* observed_output_ = nullptr;
+    bool active_ = false;
+};
+
 PushWidget* createPushWidget(const std::string& targetid, QWidget* parent) {
     return new PushWidgetImpl(targetid, parent);
+}
+
+MainOutputStatsWidget* createMainOutputStatsWidget(QWidget* parent) {
+    return new MainOutputStatsWidgetImpl(parent);
 }

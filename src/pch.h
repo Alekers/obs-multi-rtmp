@@ -11,6 +11,11 @@
 #include <QLabel>
 #include <QString>
 #include <QPushButton>
+#include <QStringList>
+#include <QToolButton>
+#include <QMenu>
+#include <QHBoxLayout>
+#include <QVBoxLayout>
 #include <QScrollArea>
 #include <QGridLayout>
 #include <QEvent>

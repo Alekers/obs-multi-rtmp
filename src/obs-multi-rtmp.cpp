@@ -7,6 +7,7 @@
 
 #include <QFileDialog>
 #include <QFile>
+#include <QSaveFile>
 #include <QIODevice>
 
 #include "push-widget.h"
@@ -123,9 +124,18 @@ public:
         layout_->setAlignment(Qt::AlignmentFlag::AlignTop);
         layout_->setSizeConstraint(QLayout::SetMinAndMaxSize);
 
-        // init widget
-        auto addButton = new QPushButton(obs_module_text("Btn.NewTarget"), container_);
-        QObject::connect(addButton, &QPushButton::clicked, [this]() {
+        layout_->setContentsMargins(4, 4, 4, 4);
+        layout_->setSpacing(4);
+
+        auto toolbar = new QWidget(container_);
+        auto toolbarLayout = new QHBoxLayout(toolbar);
+        toolbarLayout->setContentsMargins(0, 0, 0, 0);
+        toolbarLayout->setSpacing(4);
+
+        auto addButton = new QToolButton(toolbar);
+        addButton->setText(QStringLiteral("+ ") + QString::fromUtf8(obs_module_text("Btn.AddTargetShort")));
+        addButton->setToolTip(obs_module_text("Btn.NewTarget"));
+        QObject::connect(addButton, &QToolButton::clicked, [this]() {
             auto& global = GlobalMultiOutputConfig();
             auto newId = GenerateId(global);
             auto target = std::make_shared<OutputTargetConfig>();
@@ -138,26 +148,50 @@ public:
                 DeletePushWidget(newId);
             }
         });
-        layout_->addWidget(addButton);
+        toolbarLayout->addWidget(addButton);
+        toolbarLayout->addStretch();
 
-        // start all, stop all
-        auto allBtnContainer = new QWidget(this);
-        auto allBtnLayout = new QHBoxLayout();
-        auto startAllButton = new QPushButton(obs_module_text("Btn.StartAll"), allBtnContainer);
-        allBtnLayout->addWidget(startAllButton);
-        auto stopAllButton = new QPushButton(obs_module_text("Btn.StopAll"), allBtnContainer);
-        allBtnLayout->addWidget(stopAllButton);
-        allBtnContainer->setLayout(allBtnLayout);
-        layout_->addWidget(allBtnContainer);
-
-        QObject::connect(startAllButton, &QPushButton::clicked, [this]() {
+        auto startAllButton = new QToolButton(toolbar);
+        startAllButton->setText(QString(QChar(0x25B6)));
+        startAllButton->setToolTip(obs_module_text("Btn.StartAll"));
+        startAllButton->setAccessibleName(obs_module_text("Btn.StartAll"));
+        startAllButton->setFixedWidth(30);
+        toolbarLayout->addWidget(startAllButton);
+        QObject::connect(startAllButton, &QToolButton::clicked, [this]() {
             for (auto x : GetAllPushWidgets())
                 x->StartStreaming();
         });
-        QObject::connect(stopAllButton, &QPushButton::clicked, [this]() {
+
+        auto stopAllButton = new QToolButton(toolbar);
+        stopAllButton->setText(QString(QChar(0x25A0)));
+        stopAllButton->setToolTip(obs_module_text("Btn.StopAll"));
+        stopAllButton->setAccessibleName(obs_module_text("Btn.StopAll"));
+        stopAllButton->setFixedWidth(30);
+        toolbarLayout->addWidget(stopAllButton);
+        QObject::connect(stopAllButton, &QToolButton::clicked, [this]() {
             for (auto x : GetAllPushWidgets())
                 x->StopStreaming();
         });
+
+        auto moreButton = new QToolButton(toolbar);
+        moreButton->setText(QString(QChar(0x22EF)));
+        moreButton->setAccessibleName(obs_module_text("Btn.More"));
+        moreButton->setFixedWidth(30);
+        moreButton->setPopupMode(QToolButton::InstantPopup);
+        auto toolbarMenu = new QMenu(moreButton);
+        toolbarMenu->addAction(obs_module_text("Btn.ExportConfig"), this, &MultiOutputWidget::ExportConfig);
+        toolbarMenu->addAction(obs_module_text("Btn.ImportConfig"), this, &MultiOutputWidget::ImportConfig);
+        toolbarMenu->addSeparator();
+        auto aboutAction = toolbarMenu->addAction(obs_module_text("About.Title"));
+        moreButton->setMenu(toolbarMenu);
+        toolbarLayout->addWidget(moreButton);
+        QObject::connect(aboutAction, &QAction::triggered, [this]() {
+            QMessageBox::about(this, obs_module_text("About.Title"), obs_module_text("About.Text"));
+        });
+        layout_->addWidget(toolbar);
+
+        mainOutputStats_ = createMainOutputStatsWidget(container_);
+        layout_->addWidget(mainOutputStats_);
 
         // load and show outputs
         outputsContainer_ = new OutputsListWidget(container_);
@@ -193,21 +227,6 @@ public:
             &MultiOutputWidget::OnOutputMoved
         );
         layout_->addWidget(outputsContainer_);
-
-        // export / import config, so a target list (including stream keys)
-        // can be backed up or moved to another profile/PC instead of only
-        // ever living inside the current profile's obs-multi-rtmp.json
-        auto ioBtnContainer = new QWidget(this);
-        auto ioBtnLayout = new QHBoxLayout();
-        auto exportButton = new QPushButton(obs_module_text("Btn.ExportConfig"), ioBtnContainer);
-        ioBtnLayout->addWidget(exportButton);
-        auto importButton = new QPushButton(obs_module_text("Btn.ImportConfig"), ioBtnContainer);
-        ioBtnLayout->addWidget(importButton);
-        ioBtnContainer->setLayout(ioBtnLayout);
-        layout_->addWidget(ioBtnContainer);
-
-        QObject::connect(exportButton, &QPushButton::clicked, this, &MultiOutputWidget::ExportConfig);
-        QObject::connect(importButton, &QPushButton::clicked, this, &MultiOutputWidget::ImportConfig);
 
         // donate
         if (std::string("\xe5\xa4\x9a\xe8\xb7\xaf\xe6\x8e\xa8\xe6\xb5\x81") == obs_module_text("Title"))
@@ -283,14 +302,6 @@ public:
 
             layout_->addWidget(cr);
         }
-        else
-        {
-            auto label = new QLabel(u8"<p>This plugin is provided for free. <br>Author: SoraYuki (<a href=\"https://paypal.me/sorayuki0\">donate</a>) </p>", container_);
-            label->setTextFormat(Qt::RichText);
-            label->setTextInteractionFlags(Qt::TextBrowserInteraction);
-            label->setOpenExternalLinks(true);
-            layout_->addWidget(label);
-        }
 
         scroll_.setWidgetResizable(true);
         scroll_.setWidget(container_);
@@ -320,6 +331,13 @@ public:
         return result;
     }
 
+    void OnOBSEvent(obs_frontend_event event)
+    {
+        mainOutputStats_->OnOBSEvent(event);
+        for (auto x : GetAllPushWidgets())
+            x->OnOBSEvent(event);
+    }
+
     void SaveConfig()
     {
         SaveMultiOutputConfig();
@@ -327,7 +345,10 @@ public:
 
     void ExportConfig()
     {
-        SaveConfig();
+        if (QMessageBox::warning(this, obs_module_text("Btn.ExportConfig"),
+                obs_module_text("Question.ExportKeys"), QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No) != QMessageBox::Yes)
+            return;
 
         auto fileName = QFileDialog::getSaveFileName(
             this,
@@ -342,8 +363,9 @@ public:
 
         auto content = SerializeMultiOutputConfig(GlobalMultiOutputConfig());
 
-        QFile file(fileName);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QSaveFile file(fileName);
+        const auto size = static_cast<qint64>(content.size());
+        if (!file.open(QIODevice::WriteOnly) || file.write(content.c_str(), size) != size || !file.commit()) {
             QMessageBox(
                 QMessageBox::Icon::Critical,
                 obs_module_text("Notice.Title"),
@@ -353,7 +375,6 @@ public:
             ).exec();
             return;
         }
-        file.write(content.c_str(), static_cast<qint64>(content.size()));
     }
 
     void ImportConfig()
@@ -415,6 +436,13 @@ public:
         if (confirm != QMessageBox::Yes)
             return;
 
+        // A hotkey can start a target while the modal confirmation is open.
+        for (auto target : GetAllPushWidgets()) {
+            if (target->IsRunning()) {
+                QMessageBox::warning(this, obs_module_text("Notice.Title"), obs_module_text("Error.ImportActive"));
+                return;
+            }
+        }
         GlobalMultiOutputConfig() = *imported;
         SaveConfig();
         LoadConfig();
@@ -509,6 +537,7 @@ private:
     QScrollArea scroll_;
     // Widget, that contains output source widgets
     QListWidget* outputsContainer_ = 0;
+    MainOutputStatsWidget* mainOutputStats_ = nullptr;
 
     void DeletePushWidget(const std::string& targetId)
     {
@@ -527,8 +556,8 @@ private:
                 continue;
             }
             int row = outputsContainer_->row(listItem);
+            auto pushWidget = outputsContainer_->itemWidget(listItem);
             auto removedItem = outputsContainer_->takeItem(row);
-            auto pushWidget = outputsContainer_->itemWidget(removedItem);
             delete removedItem;
             if (pushWidget) {
                 pushWidget->deleteLater();
@@ -546,15 +575,15 @@ private:
         outputsContainer_->addItem(listItem);
         outputsContainer_->setItemWidget(listItem, pushWidget);
 
-        QObject::connect(pushWidget->GetDeleteButton(), &QPushButton::clicked, [this, targetId]() {
-            auto msgbox = new QMessageBox(
+        QObject::connect(pushWidget->GetDeleteAction(), &QAction::triggered, this, [this, targetId, pushWidget]() {
+            QMessageBox msgbox(
                 QMessageBox::Icon::Question,
                 obs_module_text("Question.Title"),
                 obs_module_text("Question.Delete"),
                 QMessageBox::Yes | QMessageBox::No,
                 this
             );
-            if (msgbox->exec() != QMessageBox::Yes) {
+            if (msgbox.exec() != QMessageBox::Yes || pushWidget->IsRunning()) {
                 return;
             }
             DeletePushWidget(targetId);
@@ -617,8 +646,7 @@ bool obs_module_load()
         [](enum obs_frontend_event event, void *private_data) {
             auto dock = static_cast<MultiOutputWidget*>(private_data);
 
-            for(auto x: dock->GetAllPushWidgets())
-                x->OnOBSEvent(event);
+            dock->OnOBSEvent(event);
 
             if (event == obs_frontend_event::OBS_FRONTEND_EVENT_EXIT)
             {   

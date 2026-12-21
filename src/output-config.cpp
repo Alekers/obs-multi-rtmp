@@ -247,11 +247,30 @@ std::string SerializeMultiOutputConfig(MultiOutputConfig& config) {
 std::optional<MultiOutputConfig> DeserializeMultiOutputConfig(const std::string& content) {
     try {
         auto parsed = nlohmann::json::parse(content);
-        (void)parsed;
+        if (!parsed.is_object() || !parsed.contains("targets") || !parsed.at("targets").is_array())
+            return std::nullopt;
+        for (auto key : {"targets", "video_configs", "audio_configs"}) {
+            if (!parsed.contains(key))
+                continue;
+            const auto& items = parsed.at(key);
+            if (!items.is_array())
+                return std::nullopt;
+            std::unordered_set<std::string> ids;
+            for (const auto& item : items) {
+                if (!item.is_object())
+                    return std::nullopt;
+                const auto id = item.at("id").get<std::string>();
+                if (id.empty() || !ids.insert(id).second)
+                    return std::nullopt;
+            }
+        }
+        auto config = LoadMultiOutputConfig(content);
+        if (config.targets.size() != parsed.at("targets").size())
+            return std::nullopt;
+        return config;
     } catch (const std::exception&) {
         return std::nullopt;
     }
-    return LoadMultiOutputConfig(content);
 }
 
 void SaveMultiOutputConfig() {
