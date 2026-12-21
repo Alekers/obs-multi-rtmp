@@ -1,0 +1,19 @@
+{
+    "display_name": "Multiple RTMP Output · Compact",
+    "id": "0130ae43-a99b-44b7-9b31-ac0cb4c45873",
+    "version": "0.7.4.51",
+    "authors": [
+        "SoraYuki",
+        "Alekers"
+    ],
+    "name": "obs-multi-rtmp",
+    "description": "Multi-output dock with per-platform network stats.",
+    "long_description": "Compact edition of SoraYuki's Multiple RTMP Output for OBS, with a ten-second rolling bitrate and network drop statistics.",
+    "urls": {
+        "repository": "https://github.com/Alekers/obs-multi-rtmp/tree/codex/obs33-compact",
+        "website": "https://github.com/sorayuki/obs-multi-rtmp",
+        "support": "https://github.com/Alekers/obs-multi-rtmp"
+    },
+    "has_banner": false,
+    "has_icon": false
+}

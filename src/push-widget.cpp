@@ -30,18 +30,21 @@ QString FormatBitrate(double bps)
         .arg(QString::fromLatin1(units[index]));
 }
 
+QString FormatLoss(double percent)
+{
+    if (percent > 0 && percent < 0.05)
+        return QStringLiteral("<0.1");
+    return QString::number(percent, 'f', 1);
+}
+
 QString FormatNetworkStats(const OutputStatsSnapshot& stats)
 {
     QStringList parts;
     if (stats.dropped_frames == 0) {
         parts << QString::fromUtf8(obs_module_text("Stats.Network.NoLoss"));
     } else {
-        parts << QString::fromUtf8(obs_module_text("Stats.Network.Recent"))
-                     .arg(stats.recent_loss_percent > 0 && stats.recent_loss_percent < 0.05 ? QStringLiteral("<0.1") : QString::number(stats.recent_loss_percent, 'f', 1));
-        if (stats.dropped_frames > 0) {
-            parts << QString::fromUtf8(obs_module_text("Stats.Network.Total"))
-                         .arg(stats.total_loss_percent < 0.05 ? QStringLiteral("<0.1") : QString::number(stats.total_loss_percent, 'f', 1));
-        }
+        parts << QString::fromUtf8(obs_module_text("Stats.Network.Recent")).arg(FormatLoss(stats.recent_loss_percent))
+              << QString::fromUtf8(obs_module_text("Stats.Network.Total")).arg(FormatLoss(stats.total_loss_percent));
     }
 
     if (stats.congestion_percent >= 1.0) {
@@ -54,10 +57,10 @@ QString FormatNetworkStats(const OutputStatsSnapshot& stats)
 QString FormatNetworkStatsTooltip(const OutputStatsSnapshot& stats)
 {
     return QString::fromUtf8(obs_module_text("Stats.Network.Tooltip"))
-        .arg(QString::number(stats.recent_loss_percent, 'f', 1))
+        .arg(FormatLoss(stats.recent_loss_percent))
         .arg(QString::number(stats.dropped_frames))
         .arg(QString::number(stats.total_frames))
-        .arg(QString::number(stats.total_loss_percent, 'f', 1))
+        .arg(FormatLoss(stats.total_loss_percent))
         .arg(QString::number(stats.congestion_percent, 'f', 0));
 }
 
@@ -756,8 +759,8 @@ public:
 
         layout->addWidget(name_ = new QLabel(obs_module_text("NewStreaming"), this), 0, 1);
         name_->setTextFormat(Qt::PlainText);
-        name_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-        name_->setMinimumWidth(44);
+        name_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+        name_->setMinimumWidth(64);
         name_->setStyleSheet("font-weight: bold;");
 
         layout->addWidget(msg_ = new QLabel(u8"", this), 0, 2);
@@ -783,7 +786,9 @@ public:
         enabled_action_->setCheckable(true);
         enabled_action_->setToolTip(obs_module_text("Target.Enabled"));
         menu->setToolTipsVisible(true);
-        connect(enabled_action_, &QAction::triggered, this, &PushWidgetImpl::SetEnabled);
+        connect(enabled_action_, &QAction::triggered, this, [this](bool enabled) {
+            SetEnabled(enabled);
+        });
         menu->addSeparator();
         auto editAction = menu->addAction(obs_module_text("Btn.Edit"));
         remove_action_ = menu->addAction(obs_module_text("Btn.Delete"));
@@ -1243,6 +1248,7 @@ private:
         if (obs_output_reconnecting(output)) {
             stats_tracker_ = {};
             msg_->setText(obs_module_text("Status.Reconnecting"));
+            msg_->setToolTip(msg_->text());
             network_msg_->clear();
             network_msg_->setToolTip({});
             SetStatusDot(status_dot_, StreamHealth::Warning);
@@ -1250,6 +1256,8 @@ private:
         }
 
         const auto stats = ReadStats(stats_tracker_, output, now);
+        if (stats.counters_reset)
+            begin_time_ = now;
         ShowStats(msg_, network_msg_, status_dot_, stats, now - begin_time_);
     }
 
