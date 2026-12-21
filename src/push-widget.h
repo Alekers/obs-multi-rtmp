@@ -7,6 +7,7 @@ public:
     virtual void StartStreaming() = 0;
     virtual void StopStreaming() = 0;
     virtual bool IsRunning() = 0;
+    virtual bool IsBusy() = 0;
     virtual void OnOBSEvent(obs_frontend_event ev) = 0;
     virtual QAction* GetDeleteAction() = 0;
     // Change participation only while idle; never stop a live target from the menu.

@@ -46,6 +46,6 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v6
         with:
-          name: obs-multi-rtmp-0.7.4.51-windows-x64
-          path: release/obs-multi-rtmp-0.7.4.51-windows-x64.zip
+          name: obs-multi-rtmp-0.7.4.52-windows-x64
+          path: release/obs-multi-rtmp-0.7.4.52-windows-x64.zip
           if-no-files-found: error

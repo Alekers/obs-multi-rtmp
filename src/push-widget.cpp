@@ -18,6 +18,84 @@
 
 namespace
 {
+// The same dock is often a narrow floating window or a full-width tab.
+// Keep the controls on the first line and move metrics below only if needed.
+class OutputRowFlow final : public QObject
+{
+public:
+    OutputRowFlow(QWidget* row, QGridLayout* layout, QLabel* title, QLabel* message,
+                  QLabel* network, QWidget* action, QWidget* more = nullptr)
+        : QObject(row), row_(row), layout_(layout), title_(title), message_(message),
+          network_(network), action_(action), more_(more)
+    {
+        message_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        message_->setTextFormat(Qt::PlainText);
+        network_->setTextFormat(Qt::PlainText);
+        network_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        network_->hide();
+        row_->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* e) override
+    {
+        if (obj == row_ && (e->type() == QEvent::Resize || e->type() == QEvent::LayoutRequest ||
+                            e->type() == QEvent::Show || e->type() == QEvent::FontChange))
+            Reflow();
+        return false;
+    }
+
+private:
+    void Reflow()
+    {
+        const int gap = layout_->horizontalSpacing();
+        const int available = row_->width() - layout_->contentsMargins().left()
+                            - layout_->contentsMargins().right() - 12 - gap;
+        const int actions = action_->width() + gap + (more_ ? more_->width() + gap : 0);
+        const int titleWidth = (std::max)(title_->minimumWidth(), title_->sizeHint().width());
+        const int textWidth = message_->fontMetrics().horizontalAdvance(message_->text());
+        const bool split = titleWidth + gap + textWidth + actions + 2 > available;
+        if (split != split_) {
+            split_ = split;
+            layout_->removeWidget(message_);
+            if (split)
+                layout_->addWidget(message_, 1, 1, 1, more_ ? 4 : 3);
+            else
+                layout_->addWidget(message_, 0, 2);
+            message_->setAlignment((split ? Qt::AlignLeft : Qt::AlignRight) | Qt::AlignVCenter);
+        }
+
+        // Wrap at a metric boundary, never between the label and its value.
+        if (network_->isHidden())
+            return;
+        const auto sep = QStringLiteral(" · ");
+        const auto full = QString(network_->text()).replace(QLatin1Char('\n'), sep);
+        QString formatted;
+        QString line;
+        for (const auto& part : full.split(sep)) {
+            const QString candidate = line.isEmpty() ? part : line + sep + part;
+            if (!line.isEmpty() && network_->fontMetrics().horizontalAdvance(candidate) > available - 2) {
+                formatted += line + QLatin1Char('\n');
+                line = part;
+            } else {
+                line = candidate;
+            }
+        }
+        formatted += line;
+        if (formatted != network_->text())
+            network_->setText(formatted);
+    }
+
+    QWidget* row_;
+    QGridLayout* layout_;
+    QLabel* title_;
+    QLabel* message_;
+    QLabel* network_;
+    QWidget* action_;
+    QWidget* more_;
+    bool split_ = false;
+};
+
 QString FormatBitrate(double bps)
 {
     static constexpr const char* units[] = {"bps", "Kbps", "Mbps", "Gbps", "Tbps"};
@@ -95,6 +173,7 @@ StreamHealth UpdateNetworkStatsLabel(QLabel* label, const OutputStatsSnapshot& s
 {
     label->setTextFormat(Qt::PlainText);
     label->setText(FormatNetworkStats(stats));
+    label->show();
     label->setToolTip(FormatNetworkStatsTooltip(stats));
 
     if (stats.recent_loss_percent > 5.0 || stats.congestion_percent >= 80.0) {
@@ -771,7 +850,7 @@ public:
         btn_->setText(QString(QChar(0x25B6)));
         btn_->setToolTip(obs_module_text("Btn.Start"));
         btn_->setAccessibleName(obs_module_text("Btn.Start"));
-        btn_->setFixedWidth(30);
+        btn_->setFixedSize(28, 24);
         QObject::connect(btn_, &QToolButton::clicked, [this]() {
             StartStop();
         });
@@ -779,7 +858,8 @@ public:
         auto menuButton = new QToolButton(this);
         menuButton->setText(QString(QChar(0x22EF)));
         menuButton->setAccessibleName(obs_module_text("Btn.More"));
-        menuButton->setFixedWidth(30);
+        menuButton->setFixedSize(28, 24);
+        menuButton->setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; height: 0px; }");
         menuButton->setPopupMode(QToolButton::InstantPopup);
         auto menu = new QMenu(menuButton);
         enabled_action_ = menu->addAction(obs_module_text("Target.EnabledShort"));
@@ -799,9 +879,8 @@ public:
             ShowEditDlg();
         });
 
-        layout->addWidget(network_msg_ = new QLabel(this), 1, 1, 1, 4);
-        network_msg_->setMinimumHeight(network_msg_->fontMetrics().height());
-        network_msg_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        layout->addWidget(network_msg_ = new QLabel(this), 2, 1, 1, 4);
+        new OutputRowFlow(this, layout, name_, msg_, network_msg_, btn_, menuButton);
 
         LoadConfig();
         UpdateStatusDot();
@@ -983,6 +1062,7 @@ public:
         stats_tracker_ = {};
         if (output_ && IsRunning())
             ReadStats(stats_tracker_, output_, clock::now());
+        network_msg_->hide();
         network_msg_->clear();
         network_msg_->setToolTip({});
         network_msg_->setStyleSheet({});
@@ -993,11 +1073,13 @@ public:
         return output_ != nullptr && obs_output_active(output_);
     }
 
+    bool IsBusy() override { return isStarting_ || isReconnecting_ || IsRunning(); }
+
     bool GetEnabled() override { return config_->enabled; }
 
     void SetEnabled(bool enabled) override
     {
-        if (IsRunning() || isStarting_) {
+        if (IsBusy()) {
             enabled_action_->setChecked(config_->enabled);
             return;
         }
@@ -1194,8 +1276,10 @@ public:
         badge->setStyleSheet("color: #888888; font-size: 10px;");
         layout->addWidget(badge, 0, 3);
 
-        layout->addWidget(network_msg_ = new QLabel(u8"", this), 1, 1, 1, 3);
-        network_msg_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        layout->addWidget(network_msg_ = new QLabel(this), 2, 1, 1, 3);
+        badge->setFixedWidth(badge->sizeHint().width() + 4);
+        name->setMinimumHeight(24);
+        new OutputRowFlow(this, layout, name, msg_, network_msg_, badge);
 
         timer_ = new QTimer(this);
         timer_->setInterval(std::chrono::milliseconds(1000));
@@ -1223,7 +1307,8 @@ private:
         msg_->setText(QString::fromUtf8(obs_module_text("Stats.Inactive")));
         msg_->setToolTip({});
         network_msg_->setToolTip({});
-        network_msg_->setText("");
+        network_msg_->hide();
+        network_msg_->clear();
         network_msg_->setStyleSheet("");
         SetStatusDot(status_dot_, StreamHealth::Inactive);
     }
@@ -1249,6 +1334,7 @@ private:
             stats_tracker_ = {};
             msg_->setText(obs_module_text("Status.Reconnecting"));
             msg_->setToolTip(msg_->text());
+            network_msg_->hide();
             network_msg_->clear();
             network_msg_->setToolTip({});
             SetStatusDot(status_dot_, StreamHealth::Warning);

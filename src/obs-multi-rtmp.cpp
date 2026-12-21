@@ -60,6 +60,14 @@ public:
     }
 
 protected:
+    bool viewportEvent(QEvent* event) override
+    {
+        const bool handled = QListWidget::viewportEvent(event);
+        if (event->type() == QEvent::LayoutRequest && RefreshItemSizeHints())
+            updateGeometry();
+        return handled;
+    }
+
     bool event(QEvent *event) override
     {
         const bool handled = QListWidget::event(event);
@@ -81,14 +89,18 @@ protected:
     }
 
 private:
-    void RefreshItemSizeHints()
+    bool RefreshItemSizeHints()
     {
+        bool changed = false;
         for (int i = 0; i < count(); ++i) {
             auto item = this->item(i);
             auto widget = itemWidget(item);
-            if (item && widget)
+            if (item && widget && item->sizeHint() != widget->sizeHint()) {
                 item->setSizeHint(widget->sizeHint());
+                changed = true;
+            }
         }
+        return changed;
     }
 
     int ContentHeight() const
@@ -125,9 +137,10 @@ public:
         layout_->setSizeConstraint(QLayout::SetMinAndMaxSize);
 
         layout_->setContentsMargins(4, 4, 4, 4);
-        layout_->setSpacing(4);
+        layout_->setSpacing(3);
 
         auto toolbar = new QWidget(container_);
+        toolbar->setMinimumWidth(222);
         auto toolbarLayout = new QHBoxLayout(toolbar);
         toolbarLayout->setContentsMargins(0, 0, 0, 0);
         toolbarLayout->setSpacing(4);
@@ -177,6 +190,7 @@ public:
         moreButton->setText(QString(QChar(0x22EF)));
         moreButton->setAccessibleName(obs_module_text("Btn.More"));
         moreButton->setFixedWidth(30);
+        moreButton->setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; height: 0px; }");
         moreButton->setPopupMode(QToolButton::InstantPopup);
         auto toolbarMenu = new QMenu(moreButton);
         toolbarMenu->addAction(obs_module_text("Btn.ExportConfig"), this, &MultiOutputWidget::ExportConfig);
@@ -209,6 +223,7 @@ public:
             "   border: none;"
             "   background: transparent;"
             "}"
+            "QListWidget::item { padding: 0px; margin: 0px; border: none; }"
             "QListWidget::item:selected, QListWidget::item:active {"
             "   border: none;"
             "   background: transparent;"
@@ -414,7 +429,7 @@ public:
         }
 
         for (auto x : GetAllPushWidgets()) {
-            if (x->IsRunning()) {
+            if (x->IsBusy()) {
                 QMessageBox(
                     QMessageBox::Icon::Warning,
                     obs_module_text("Notice.Title"),
@@ -438,7 +453,7 @@ public:
 
         // A hotkey can start a target while the modal confirmation is open.
         for (auto target : GetAllPushWidgets()) {
-            if (target->IsRunning()) {
+            if (target->IsBusy()) {
                 QMessageBox::warning(this, obs_module_text("Notice.Title"), obs_module_text("Error.ImportActive"));
                 return;
             }
@@ -583,7 +598,7 @@ private:
                 QMessageBox::Yes | QMessageBox::No,
                 this
             );
-            if (msgbox.exec() != QMessageBox::Yes || pushWidget->IsRunning()) {
+            if (msgbox.exec() != QMessageBox::Yes || pushWidget->IsBusy()) {
                 return;
             }
             DeletePushWidget(targetId);
